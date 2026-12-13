@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -49,6 +50,15 @@ import reactor.core.scheduler.Schedulers;
 public class StdioMcpTransport {
 
 	private static final Logger logger = LoggerFactory.getLogger(StdioMcpTransport.class);
+
+	/**
+	 * How long {@link #closeGracefully()} waits for the write the writer thread may be
+	 * running. Waiting makes the completion mean that no line of an in-flight request
+	 * follows it; the bound keeps the close from hanging behind a write to a client that
+	 * has stopped reading stdout (servers SHOULD exit promptly). The trade-off: a write
+	 * that takes longer than this can still end after the close has completed.
+	 */
+	static final Duration CLOSE_WRITER_DRAIN_TIMEOUT = Duration.ofMillis(500);
 
 	// Stdio has no headers, so nothing is mirrored (neither Mcp-Name nor Mcp-Param-*)
 	// and features skip header validation.
@@ -142,9 +152,23 @@ public class StdioMcpTransport {
 					this.inFlight.values().forEach(entry -> entry.subscription().dispose());
 					this.inFlight.clear();
 					this.readerScheduler.dispose();
-					this.writer.dispose();
-					this.writerScheduler.dispose();
 				})
+					// Wait, up to CLOSE_WRITER_DRAIN_TIMEOUT, for the task the writer
+					// may be running: the worker runs its tasks one at a time in FIFO
+					// order, so this barrier runs after every task that started
+					// before it. Then continue off the writer thread.
+					.then(Mono.<Void>create(sink -> {
+						try {
+							this.writer.schedule(sink::success);
+						}
+						catch (RejectedExecutionException e) {
+							sink.success();
+						}
+					}).timeout(CLOSE_WRITER_DRAIN_TIMEOUT, Mono.empty()).publishOn(Schedulers.boundedElastic()))
+					.then(Mono.fromRunnable(() -> {
+						this.writer.dispose();
+						this.writerScheduler.dispose();
+					}))
 					.onErrorComplete()
 					.doFinally(ignored -> this.completion.tryEmitEmpty())
 					.subscribeOn(Schedulers.boundedElastic())
@@ -296,7 +320,7 @@ public class StdioMcpTransport {
 			this.writer.schedule(() -> {
 				// Checked when written, not when queued: a cancellation must also stop
 				// output queued before it arrived, or emitted while it was processed.
-				if (request != null && request.cancelled().get()) {
+				if (this.closing.get() || (request != null && request.cancelled().get())) {
 					logger.debug("Dropping outbound message of a cancelled request: {}", message);
 					return;
 				}
