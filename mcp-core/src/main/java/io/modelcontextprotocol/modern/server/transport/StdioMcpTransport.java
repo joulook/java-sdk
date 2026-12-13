@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.McpJsonMapper;
@@ -76,6 +77,23 @@ public class StdioMcpTransport {
 	private final Scheduler.Worker writer = this.writerScheduler.createWorker();
 
 	private final Map<Object, InFlight> inFlight = new ConcurrentHashMap<>();
+
+	// The id of the request whose cancellation is being handled. Published before
+	// anything else; from then on, a request still in progress is settled CANCELLED by
+	// whichever of the writer's check, the response callback or the cancellation
+	// reaches it first.
+	private volatile Object cancelling;
+
+	// The states of an InFlight. A request leaves IN_PROGRESS once, by compareAndSet,
+	// whichever settles it first: to ANSWERED by its response callback, so all its output
+	// is written, or to CANCELLED, so no more of it is. Publishing a cancellation does
+	// not settle the request: a callback that read cancelling before the publish can
+	// still settle ANSWERED after it.
+	private static final int IN_PROGRESS = 0;
+
+	private static final int ANSWERED = 1;
+
+	private static final int CANCELLED = 2;
 
 	private final Sinks.Empty<Void> completion = Sinks.empty();
 
@@ -221,10 +239,17 @@ public class StdioMcpTransport {
 			return;
 		}
 		Object requestId = params.get("requestId");
-		InFlight entry = this.inFlight.remove(McpStdio.idKey(requestId));
+		Object key = McpStdio.idKey(requestId);
+		this.cancelling = key;
+		logger.debug("Request {} cancelled by the client: {}", requestId, params.get("reason"));
+		InFlight entry = this.inFlight.get(key);
 		if (entry != null) {
-			logger.debug("Request {} cancelled by the client: {}", requestId, params.get("reason"));
-			entry.cancelled().set(true);
+			entry.state().compareAndSet(IN_PROGRESS, CANCELLED);
+		}
+		// Cleared once the request has left IN_PROGRESS or is gone.
+		this.cancelling = null;
+		if (entry != null && entry.state().get() == CANCELLED) {
+			this.inFlight.remove(key, entry);
 			entry.subscription().dispose();
 		}
 	}
@@ -233,7 +258,7 @@ public class StdioMcpTransport {
 		Object key = McpStdio.idKey(request.id());
 		// Registered before subscribing: a request that completes synchronously removes
 		// its own entry in doFinally, which must not run before the put.
-		InFlight entry = new InFlight(Disposables.swap(), new AtomicBoolean());
+		InFlight entry = new InFlight(key, Disposables.swap(), new AtomicInteger(IN_PROGRESS));
 		if (this.inFlight.putIfAbsent(key, entry) != null) {
 			// Not answered: an error carrying this id would be taken by the client as the
 			// response to the request still in flight.
@@ -267,11 +292,17 @@ public class StdioMcpTransport {
 		entry.subscription().update(flux.doFinally(signal -> {
 			this.inFlight.remove(key, entry);
 		}).subscribe(message -> {
-			// Freed before the response is queued: once the client has it, it may reuse
-			// the id while this subscription has yet to reach doFinally.
-			if (message instanceof JSONRPCResponse) {
-				this.inFlight.remove(key, entry);
+			if (!(message instanceof JSONRPCResponse)) {
+				emit(message, entry);
+				return;
 			}
+			// The response is taken when cancelling is read here. Read before the
+			// publish, the request settles ANSWERED (unless already CANCELLED) and its
+			// output drains; read after, it settles CANCELLED. Freed before the
+			// response is queued: once the client has it, it may reuse the id while
+			// this subscription has yet to reach doFinally.
+			entry.state().compareAndSet(IN_PROGRESS, key.equals(this.cancelling) ? CANCELLED : ANSWERED);
+			this.inFlight.remove(key, entry);
 			emit(message, entry);
 		}));
 	}
@@ -296,7 +327,7 @@ public class StdioMcpTransport {
 			this.writer.schedule(() -> {
 				// Checked when written, not when queued: a cancellation must also stop
 				// output queued before it arrived, or emitted while it was processed.
-				if (request != null && request.cancelled().get()) {
+				if (request != null && isCancelled(request)) {
 					logger.debug("Dropping outbound message of a cancelled request: {}", message);
 					return;
 				}
@@ -307,6 +338,19 @@ public class StdioMcpTransport {
 			// Passed the check just as shutdown disposed the writer.
 			logger.debug("Dropping outbound message after shutdown: {}", message);
 		}
+	}
+
+	// cancelling must be read before the state. A request in progress whose
+	// cancellation is being handled is cancelled here if the response or the
+	// cancellation has not settled it yet; once cancelling is cleared, the state is
+	// settled. Only a check that read cancelling before it was published can pass for
+	// a request cancelled in progress.
+	private boolean isCancelled(InFlight request) {
+		Object cancelling = this.cancelling;
+		if (request.key().equals(cancelling)) {
+			request.state().compareAndSet(IN_PROGRESS, CANCELLED);
+		}
+		return request.state().get() == CANCELLED;
 	}
 
 	private void writeLine(JSONRPCMessage message) {
@@ -321,7 +365,7 @@ public class StdioMcpTransport {
 		}
 	}
 
-	private record InFlight(Disposable.Swap subscription, AtomicBoolean cancelled) {
+	private record InFlight(Object key, Disposable.Swap subscription, AtomicInteger state) {
 	}
 
 }

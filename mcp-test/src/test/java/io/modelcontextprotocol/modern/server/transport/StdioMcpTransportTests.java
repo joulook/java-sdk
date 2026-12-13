@@ -25,10 +25,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.UnsynchronizedAppenderBase;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.json.McpJsonMapper;
@@ -59,6 +65,7 @@ import io.modelcontextprotocol.modern.server.feature.ToolsFeature;
 import io.modelcontextprotocol.modern.server.feature.ToolsPage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -94,6 +101,14 @@ class StdioMcpTransportTests {
 	private StdioMcpTransport transport;
 
 	private Sinks.Empty<Void> done = Sinks.empty();
+
+	private final Map<Object, Sinks.Many<JSONRPCMessage>> streams = new ConcurrentHashMap<>();
+
+	private final Set<Object> handled = ConcurrentHashMap.newKeySet();
+
+	private final Logger transportLogger = (Logger) LoggerFactory.getLogger(StdioMcpTransport.class);
+
+	private UnsynchronizedAppenderBase<ILoggingEvent> cancellationHook;
 
 	private void start(McpRequestManager manager) throws IOException {
 		start(manager, this.jsonMapper, UnaryOperator.identity());
@@ -162,6 +177,10 @@ class StdioMcpTransportTests {
 	void tearDown() {
 		if (this.transport != null) {
 			this.transport.closeGracefully().block();
+		}
+		if (this.cancellationHook != null) {
+			this.transportLogger.detachAppender(this.cancellationHook);
+			this.transportLogger.setLevel(null);
 		}
 	}
 
@@ -806,6 +825,267 @@ class StdioMcpTransportTests {
 				this.jsonMapper, System.in, System.out, 0))
 			.isInstanceOf(IllegalArgumentException.class)
 			.hasMessageContaining("inputMaxSize must be positive");
+	}
+
+	// Request 1 is in progress and emits once the transport has seen its cancellation,
+	// before the request is disposed. Request 2 then answers, and the hook waits until
+	// that answer is written: request 1's output would be written before it.
+
+	@Test
+	void progressEmittedOnceTheCancellationIsSeenIsNotWritten() throws Exception {
+		assertNotWrittenOnceCancelled(stream -> stream.tryEmitNext(progress("t1", 1.5)));
+	}
+
+	@Test
+	void responseEmittedOnceTheCancellationIsSeenIsNotWritten() throws Exception {
+		assertNotWrittenOnceCancelled(stream -> stream.tryEmitNext(completeResponse(1)));
+	}
+
+	// The handler's own thread takes the response, so the transport no longer finds the
+	// request when it looks it up.
+	@Test
+	void responseTakenOnTheHandlerThreadOnceTheCancellationIsSeenIsNotWritten() throws Exception {
+		assertNotWrittenOnceCancelled(
+				stream -> CompletableFuture.supplyAsync(() -> stream.tryEmitNext(completeResponse(1)))
+					.orTimeout(5, TimeUnit.SECONDS)
+					.join());
+	}
+
+	@Test
+	void handlerFailingOnceTheCancellationIsSeenWritesNoError() throws Exception {
+		assertNotWrittenOnceCancelled(stream -> stream.tryEmitError(new IllegalStateException("boom")));
+	}
+
+	private void assertNotWrittenOnceCancelled(Function<Sinks.Many<JSONRPCMessage>, Sinks.EmitResult> emission)
+			throws Exception {
+		CountDownLatch answerWritten = new CountDownLatch(1);
+		CompletableFuture<List<Sinks.EmitResult>> hook = new CompletableFuture<>();
+		// The hook runs inside the logger, which swallows its exceptions: the outcome is
+		// reported through the future instead.
+		onCancellationSeen(() -> {
+			try {
+				Sinks.EmitResult first = emission.apply(stream(1));
+				Sinks.EmitResult second = stream(2).tryEmitNext(completeResponse(2));
+				awaitLatch(answerWritten);
+				hook.complete(List.of(first, second));
+			}
+			catch (Throwable ex) {
+				hook.completeExceptionally(ex);
+			}
+		});
+		start(streamingManager(), this.jsonMapper, stream -> new FilterOutputStream(stream) {
+			@Override
+			public void write(byte[] b) throws IOException {
+				out.write(b);
+				if (Integer.valueOf(2).equals(jsonMapper.readValue(b, Map.class).get("id"))) {
+					answerWritten.countDown();
+				}
+			}
+		});
+
+		send("tools/call", 1, Map.of("_meta", meta(), "name", "streams"));
+		send("tools/call", 2, Map.of("_meta", meta(), "name", "streams"));
+		awaitSubscribed(1);
+		awaitSubscribed(2);
+		send("notifications/cancelled", null, Map.of("requestId", 1));
+
+		assertThat(hook.get(5, TimeUnit.SECONDS)).containsExactly(Sinks.EmitResult.OK, Sinks.EmitResult.OK);
+		assertThatJson(readLineWithTimeout()).isEqualTo(completeResult(2));
+	}
+
+	// The transport has taken request 1's response before the cancellation, while the
+	// writer is still busy with the progress queued before it: both are written once.
+	@Test
+	void responseTakenBeforeTheCancellationIsWrittenWithItsProgress() throws Exception {
+		CountDownLatch progressHeld = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		start(streamingManager(), this.jsonMapper, stream -> new FilterOutputStream(stream) {
+			@Override
+			public void write(byte[] b) throws IOException {
+				if (progressHeld.getCount() > 0 && new String(b, StandardCharsets.UTF_8).contains("progress")) {
+					progressHeld.countDown();
+					awaitLatch(release);
+				}
+				out.write(b);
+			}
+		});
+
+		send("tools/call", 1, Map.of("_meta", meta(), "name", "streams"));
+		awaitSubscribed(1);
+		assertThat(stream(1).tryEmitNext(progress("t1", 1.5))).isEqualTo(Sinks.EmitResult.OK);
+		awaitLatch(progressHeld);
+		assertThat(stream(1).tryEmitNext(completeResponse(1))).isEqualTo(Sinks.EmitResult.OK);
+		send("notifications/cancelled", null, Map.of("requestId", 1));
+		// Lines are handled in order: once request 2 is handled, so is the cancellation.
+		send("tools/list", 2, Map.of("_meta", meta()));
+		await().atMost(Duration.ofSeconds(5)).until(() -> this.handled.contains(2));
+		release.countDown();
+
+		assertThatJson(readLineWithTimeout()).isEqualTo(progressJson("t1", 1.5));
+		assertThatJson(readLineWithTimeout()).isEqualTo(completeResult(1));
+		assertThatJson(readLineWithTimeout()).isEqualTo(emptyResult(2));
+	}
+
+	// Request 1 has answered before its cancellation, and a progress message is queued
+	// ahead of its response. The hook lets the writer reach that progress while the
+	// cancellation is being handled; both are written, in order. On main the hook does
+	// not run, as main logs only for a request it still finds.
+	@Test
+	void answeredRequestCancelledWithItsOutputQueuedWritesAllOfIt() throws Exception {
+		CountDownLatch held = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		CountDownLatch progressWritten = new CountDownLatch(1);
+		CompletableFuture<Void> hook = new CompletableFuture<>();
+		onCancellationSeen(() -> {
+			try {
+				release.countDown();
+				awaitLatch(progressWritten);
+				hook.complete(null);
+			}
+			catch (Throwable ex) {
+				hook.completeExceptionally(ex);
+			}
+		});
+		start(streamingManager(), this.jsonMapper, stream -> new FilterOutputStream(stream) {
+			@Override
+			public void write(byte[] b) throws IOException {
+				Map<?, ?> line = jsonMapper.readValue(b, Map.class);
+				if (Integer.valueOf(9).equals(line.get("id"))) {
+					held.countDown();
+					awaitLatch(release);
+				}
+				out.write(b);
+				if ("notifications/progress".equals(line.get("method"))) {
+					progressWritten.countDown();
+				}
+			}
+		});
+
+		send("tools/call", 1, Map.of("_meta", meta(), "name", "streams"));
+		awaitSubscribed(1);
+		send("tools/list", 9, Map.of("_meta", meta()));
+		awaitLatch(held);
+		assertThat(stream(1).tryEmitNext(progress("t1", 1.5))).isEqualTo(Sinks.EmitResult.OK);
+		assertThat(stream(1).tryEmitNext(completeResponse(1))).isEqualTo(Sinks.EmitResult.OK);
+		send("notifications/cancelled", null, Map.of("requestId", 1));
+		// Lines are handled in order: once request 2 is handled, so is the cancellation.
+		send("tools/list", 2, Map.of("_meta", meta()));
+		await().atMost(Duration.ofSeconds(5)).until(() -> this.handled.contains(2));
+		release.countDown();
+
+		if (hook.isDone()) {
+			hook.get();
+		}
+		assertThatJson(readLineWithTimeout()).isEqualTo(emptyResult(9));
+		assertThatJson(readLineWithTimeout()).isEqualTo(progressJson("t1", 1.5));
+		assertThatJson(readLineWithTimeout()).isEqualTo(completeResult(1));
+		assertThatJson(readLineWithTimeout()).isEqualTo(emptyResult(2));
+	}
+
+	// The first request answers but its stream never completes. Cancelling it, or an
+	// unknown id, is not answered, and its id can be reused at once.
+	@Test
+	void idOfAnAnsweredRequestCanBeReusedAndItsCancellationIsIgnored() throws Exception {
+		AtomicInteger calls = new AtomicInteger();
+		start(managerOf((transportContext, request) -> {
+			if (calls.getAndIncrement() == 0) {
+				return Mono.just(McpTransportResponse
+					.streaming(Flux.concat(Flux.just((JSONRPCMessage) completeResponse(1)), Flux.never())));
+			}
+			return Mono.just(McpTransportResponse.result(JSONRPCResponse.result(request.id(), Map.of())));
+		}));
+
+		send("tools/call", 1, Map.of("_meta", meta()));
+		assertThatJson(readLineWithTimeout()).isEqualTo(completeResult(1));
+		send("notifications/cancelled", null, Map.of("requestId", 1));
+		send("notifications/cancelled", null, Map.of("requestId", 42));
+		send("tools/call", 1, Map.of("_meta", meta()));
+		assertThatJson(readLineWithTimeout()).isEqualTo(emptyResult(1));
+	}
+
+	// A request named "streams" gets a response stream that the test feeds through
+	// stream(id); any other request is answered at once with an empty result.
+	private McpRequestManager streamingManager() {
+		return managerOf((transportContext, request) -> {
+			this.handled.add(request.id());
+			if (!"streams".equals(((Map<?, ?>) request.params()).get("name"))) {
+				return Mono.just(McpTransportResponse.result(JSONRPCResponse.result(request.id(), Map.of())));
+			}
+			return Mono.just(McpTransportResponse.streaming(stream(request.id()).asFlux()));
+		});
+	}
+
+	private Sinks.Many<JSONRPCMessage> stream(Object id) {
+		return this.streams.computeIfAbsent(id, ignored -> Sinks.many().unicast().onBackpressureBuffer());
+	}
+
+	private void awaitSubscribed(Object id) {
+		await().atMost(Duration.ofSeconds(5)).until(() -> stream(id).currentSubscriberCount() == 1);
+	}
+
+	// Runs hook on the reader thread when the transport logs that it has cancelled a
+	// request. The tests that use it depend on where that line sits: after the
+	// cancellation is seen and before the request is looked up and flagged (on main,
+	// between removing the request and flagging it). If the line moved after the flag,
+	// they would pass without exercising the race. Unsynchronized, so the writer can
+	// log while the hook waits.
+	private void onCancellationSeen(Runnable hook) {
+		this.cancellationHook = new UnsynchronizedAppenderBase<>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				if (event.getMessage().startsWith("Request {} cancelled by the client")) {
+					hook.run();
+				}
+			}
+		};
+		this.cancellationHook.start();
+		this.transportLogger.addAppender(this.cancellationHook);
+		this.transportLogger.setLevel(Level.DEBUG);
+	}
+
+	private static void awaitLatch(CountDownLatch latch) {
+		try {
+			if (!latch.await(5, TimeUnit.SECONDS)) {
+				throw new IllegalStateException("Timed out waiting for the test to proceed");
+			}
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException(e);
+		}
+	}
+
+	private static JSONRPCResponse completeResponse(int id) {
+		return JSONRPCResponse.result(id, Map.of("resultType", "complete"));
+	}
+
+	private static JSONRPCNotification progress(String token, double progress) {
+		return new JSONRPCNotification("notifications/progress", Map.of("progressToken", token, "progress", progress));
+	}
+
+	private static String progressJson(String token, double progress) {
+		return """
+				{
+				  "jsonrpc": "2.0",
+				  "method": "notifications/progress",
+				  "params": {
+				    "progressToken": "%s",
+				    "progress": %s
+				  }
+				}
+				""".formatted(token, progress);
+	}
+
+	private static String completeResult(int id) {
+		return """
+				{
+				  "jsonrpc": "2.0",
+				  "id": %s,
+				  "result": {
+				    "resultType": "complete"
+				  }
+				}
+				""".formatted(id);
 	}
 
 	private String readLineWithTimeout() throws IOException {
